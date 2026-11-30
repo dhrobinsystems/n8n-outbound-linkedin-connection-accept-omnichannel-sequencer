@@ -55,6 +55,8 @@ Running cold email and LinkedIn outreach in silos creates awkward prospect exper
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### ASCII Execution Flow
 
 ```text
