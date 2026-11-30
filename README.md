@@ -61,6 +61,8 @@ Launching cold outbound campaigns on newly registered domains or under-warmed ma
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### ASCII Execution Flow
 
 ```text
