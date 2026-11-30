@@ -1,0 +1,13 @@
+{
+  "channel": "YOUR_SLACK_CHANNEL_NAME",
+  "text": ":speech_balloon: LinkedIn dm_reply: Jordan Lee (Email Paused: true)",
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": ":speech_balloon: *LinkedIn Omnichannel Sync*\n*Prospect:* Jordan Lee (`zzz_TEST_jordan.lee@example.invalid`)\n*Event:* `dm_reply` via `heyreach`\n*Cold Email Sequence Paused:* `true`\n*Message / Context:* Thanks for reaching out—happy to chat next Tuesday at 2 PM."
+      }
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "source": "heyreach",
+  "raw_event_type": "message_reply",
+  "normalized_event": "dm_reply",
+  "is_actionable": true,
+  "should_pause_email": true,
+  "prospect_email": "zzz_TEST_jordan.lee@example.invalid",
+  "prospect_name": "Jordan Lee",
+  "linkedin_url": "[https://www.linkedin.com/in/zzz-test-jordan-lee](https://www.linkedin.com/in/zzz-test-jordan-lee)",
+  "smartlead_lead_id": "900123",
+  "campaign_id": "YOUR_SMARTLEAD_CAMPAIGN_ID",
+  "message_body": "Thanks for reaching out—happy to chat next Tuesday at 2 PM.",
+  "event_timestamp": "2026-11-30T10:15:00.000Z",
+  "event_hash": "5f2a90c14d88e713"
+}

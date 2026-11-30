@@ -1,0 +1,15 @@
+{
+  "inputs": [
+    {
+      "idProperty": "email",
+      "id": "zzz_TEST_jordan.lee@example.invalid",
+      "properties": {
+        "omni_linkedin_status": "LINKEDIN_REPLIED",
+        "omni_last_linkedin_event": "dm_reply",
+        "omni_last_linkedin_event_at": "2026-11-30T10:15:00.000Z",
+        "omni_last_event_hash": "5f2a90c14d88e713",
+        "omni_cold_email_paused": "true"
+      }
+    }
+  ]
+}
