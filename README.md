@@ -1,29 +1,23 @@
-# n8n-outbound-cold-domain-provisioning-warmup-readiness-gate
+# n8n-outbound-linkedin-connection-accept-omnichannel-sequencer
 
-A deterministic pre-flight readiness gate orchestrator in n8n that audits cold outbound sending domains—verifying **registrar domain age**, **MX**, **SPF**, **DKIM**, and **DMARC** DNS records, **custom tracking domain CNAME** alignment, and **minimum 21-day warmup age and volume**—before unlocking **Smartlead** or **Instantly** campaign assignment and recording audit state in **HubSpot**.
+An event-driven omnichannel outbound workflow in n8n that bridges LinkedIn automation tools (**HeyReach** or **Expandi**) with **Smartlead** and **HubSpot**—automatically pausing cold email sequence steps the moment a prospect accepts a LinkedIn connection invite or replies via DM, logging conversation context to the HubSpot contact timeline, and alerting reps in **Slack**.
 
-```text
-+-----------------------+     +----------------------------+     +---------------------------------+
-| Daily Cron / Manual   | --> | Config & Threshold         | --> | HubSpot Candidate Sending       |
-| Gate Audit Trigger    |     | Guardrail Validation       |     | Domains Search                  |
-+-----------------------+     +----------------------------+     +---------------------------------+
-                                                                                    |
-                                                                                    v
-+-----------------------+     +----------------------------+     +---------------------------------+
-| Rate-Limit Cool-Down  | <-- | Safety Gate: Live & Diff?  | <-- | Batch Iterator + DNS Checks     |
-+-----------------------+     +----------------------------+     | (MX, SPF, DKIM, DMARC, CNAME)   |
-        |                       |                        |       +---------------------------------+
-        |                       v (True)                 v (False)
-        |             +-------------------+    +-------------------+
-        |             | HubSpot PATCH +   |    | Dry-Run / Hash    |
-        |             | Sequencer Unlock  |    | Skip Audit Log    |
-        |             +-------------------+    +-------------------+
-        +-----------------------+------------------------+
-                                |
-                                v
-                  +---------------------------+
-                  | Readiness Audit Summary   |
-                  +---------------------------+
+```
++---------------------------+     +------------------------------+     +-----------------------------+
+| HeyReach / Expandi        | --> | Config & Event Normalizer    | --> | Filter: Accept or DM Reply? |
+| Webhook / Manual Test     |     | + Pause Policy Evaluator     |     +-----------------------------+
++---------------------------+     +------------------------------+            |             |
+                                                                           Yes  |             | No
+                                                                                v             v
++---------------------------+     +------------------------------+     +-----------------------------+
+| Slack Rep Notification    | <-- | HubSpot Contact Upsert +     | <-- | Safety Gate: Live Mode?     |
++---------------------------+     | Timeline Note Creation       |     +-----------------------------+
+                                  +------------------------------+            | Dry-Run
+                                        ^                                     v
+                                        |                            +-----------------------------+
+                                  +-----+------------------------+     | Audit Log Dry-Run / Event   |
+                                  | Smartlead Sequence Pause     |     +-----------------------------+
+                                  +------------------------------+
 ```
 
 ---
@@ -47,119 +41,79 @@ A deterministic pre-flight readiness gate orchestrator in n8n that audits cold o
 
 ## Why This Design
 
-Launching cold outbound campaigns on newly registered domains or under-warmed mailboxes is one of the fastest ways to trigger spam traps, damage domain reputation, and burn entire outbound domain pools.
+Running cold email and LinkedIn outreach in silos creates awkward prospect experiences: reps send a cold follow-up email hours after a prospect accepted a connection request or replied in LinkedIn DMs, while conversation context remains trapped inside LinkedIn tooling instead of HubSpot.
 
 | Engineering Concern | Naive Implementation Risk | How This Architecture Solves It |
 | :--- | :--- | :--- |
-| **Premature Campaign Launch** | Account managers or automated scripts attach freshly bought domains to active campaigns before DNS propagation or warmup matures. | Enforces a composite pre-flight gate requiring domain age, `MX`, `SPF`, `DKIM`, `DMARC`, tracking `CNAME`, and warmup day/volume thresholds before unlocking campaign assignment. |
-| **Safe Staging & Mutation Control** | Running a readiness orchestrator for the first time can flip campaign-unlock flags or send Slack alerts on unverified test records. | Defaults to `DOMAIN_GATE_DRY_RUN=true` and supports `DOMAIN_GATE_TEST_PREFIX=zzz_TEST_` for isolated sandbox runs. |
-| **Idempotent CRM Audit Writes** | Updating HubSpot every day with identical pass/fail statuses pollutes property history unnecessarily. | Computes a 16-character SHA-256 fingerprint (`sending_gate_last_hash`) of the domain readiness state and skips HubSpot `PATCH` calls unless state changed. |
-| **Explainable Gate Diagnostics** | A simple boolean (`ready: false`) leaves deliverability engineers guessing whether DKIM, DMARC, CNAME, or warmup volume failed. | Persists a structured JSON checklist (`sending_readiness_checklist_json`) and lists `failed_checks` for every evaluated domain. |
-| **DNS & API Rate-Limit Safety** | Auditing dozens of domains concurrently with 5 DNS lookups each can burst against resolvers or sequencer APIs. | Processes domains through **Rate-Limit Batch Iterator** (`DOMAIN_GATE_BATCH_SIZE`) with **Rate-Limit Cool-Down Delay** (`DOMAIN_GATE_BATCH_DELAY_MS`) and HTTP retry backoff. |
+| **Omnichannel Collision Prevention** | Prospects who engage on LinkedIn still receive automated cold email nudges, hurting brand perception. | Evaluates `PAUSE_ON_ACCEPT` and `PAUSE_ON_DM_REPLY` on every connection accept or DM reply and pauses the prospect's Smartlead campaign lead immediately in live mode. |
+| **Safe Staging & Rollout** | Connecting live LinkedIn webhooks immediately mutates active Smartlead campaigns and HubSpot contacts. | Defaults to `OMNI_DRY_RUN=true` and supports `OMNI_TEST_PREFIX=zzz_TEST_` so payloads and pause decisions can be verified before enabling live writes. |
+| **Provider Normalization** | HeyReach and Expandi emit varying event names and nested lead fields. | Normalizes event types (`connection_accepted`, `dm_reply`) and lead attributes into a single canonical schema before branching. |
+| **CRM Timeline Observability** | Reps lack visibility into LinkedIn replies and connection milestones inside HubSpot contact records. | Updates omnichannel status properties on the HubSpot contact and creates a structured timeline note containing profile URL, event type, and DM text. |
+| **Event Fingerprinting & Retries** | Webhook retries or brief API hiccups can drop updates or lack audit traceability. | Generates a 16-character SHA-256 `event_hash` and configures HTTP retry backoff (`maxTries: 3`) across Smartlead, HubSpot, and Slack requests. |
 
 ---
 
 ## Architecture & Node Breakdown
 
-![Workflow Overview](./assets/workflow-overview.png)
-
 ### ASCII Execution Flow
 
 ```text
-[Daily Readiness Gate Schedule] ---+
-                                   +--> [Load & Normalize Gate Config]
-[Manual On-Demand Gate Audit] -----+                 |
-                                                     v
-                                 [Guardrail - Validate Gate Thresholds]
-                                                     |
-                                                     v
-                               [HubSpot - Fetch Candidate Sending Domains]
-                                                     |
-                                                     v
-                                   [Split Candidate Sending Domains]
-                                                     |
-                                                     v
-                                     [Rate-Limit Batch Iterator]
-                                      /                         \
-                                (Each Batch)                  (Done)
-                                    /                             \
-                                   v                               v
-             [DNS: MX, SPF, DKIM, DMARC, CNAME]     [Generate Readiness Audit Summary]
-                                   |
-                                   v
-            [Evaluate Domain DNS, Age & Warmup Checklist]
-                                   |
-                                   v
-                    [Safety Gate - Live Mode & State Changed?]
-                       /                                 \
-                   (True)                               (False)
-                     /                                     \
-                    v                                       v
-[HubSpot - Write Domain Readiness Gate State]   [Audit Log - Dry-Run / Unchanged Domain]
-                    |                                       |
-                    v                                       |
-[Filter - Ready to Unlock Campaign Assignment?]              |
-        /                       \                           |
-    (True)                   (False)                        |
-      /                           \                         |
-     v                             \                        |
-[Outbound Sequencer - Unlock]       +-----------------------+
-     |                                                      |
-     v                                                      v
-[Slack - Notify Ops on Domain Unlock] ----------> [Rate-Limit Cool-Down Delay]
-                                                            |
-                                                            +--> [Rate-Limit Batch Iterator]
+[Webhook - HeyReach / Expandi Event] ---+
+                                        +--> [Normalize LinkedIn Event & Pause Policy]
+[Manual On-Demand Omnichannel Test] ----+                 |
+                                                          v
+                                       [Filter - Connection Accept or DM Reply?]
+                                         /                                  \
+                                     (True)                               (False)
+                                       /                                      \
+                                      v                                        v
+                     [Safety Gate - Live Mode Enabled?]         [Audit Log - Dry-Run / Non-Actionable Event]
+                        /                          \
+                    (True)                        (False)
+                      /                               \
+                     v                                 +---> [Audit Log - Dry-Run / Non-Actionable Event]
+    +----------------+----------------+
+    |                                 |
+    v                                 v
+[Filter - Pause Smartlead?]   [HubSpot - Update Prospect Omnichannel State]
+    | (True)                          |
+    v                                 v
+[Smartlead - Pause Cold Email] [HubSpot - Log Conversation Note to Timeline]
+                                      |
+                                      v
+                               [Slack - Notify Rep on LinkedIn Engagement]
 ```
 
 ### Mermaid Execution Flow
 
 ```mermaid
 flowchart TD
-    T1["Daily Readiness Gate Schedule"] --> CFG["Load & Normalize Gate Config"]
-    T2["Manual On-Demand Gate Audit"] --> CFG
-    CFG --> VAL["Guardrail - Validate Gate Thresholds"]
-    VAL --> HSREAD["HubSpot - Fetch Candidate Sending Domains"]
-    HSREAD --> SPLIT["Split Candidate Sending Domains"]
-    SPLIT --> BATCH["Rate-Limit Batch Iterator"]
-    BATCH -- "Done" --> SUM["Generate Readiness Audit Summary"]
-    BATCH -- "Each Batch" --> MX["DNS - Query MX Records"]
-    BATCH -- "Each Batch" --> SPF["DNS - Query Root TXT (SPF)"]
-    BATCH -- "Each Batch" --> DKIM["DNS - Query DKIM Selector TXT"]
-    BATCH -- "Each Batch" --> DMARC["DNS - Query DMARC TXT"]
-    BATCH -- "Each Batch" --> CNAME["DNS - Query Custom Tracking CNAME"]
-    MX --> EVAL["Evaluate Domain DNS, Age & Warmup Checklist"]
-    SPF --> EVAL
-    DKIM --> EVAL
-    DMARC --> EVAL
-    CNAME --> EVAL
-    EVAL --> GATE{"Safety Gate - Live Mode & State Changed?"}
-    GATE -- "True" --> HSWRITE["HubSpot - Write Domain Readiness Gate State"]
-    GATE -- "False" --> SKIP["Audit Log - Dry-Run / Unchanged Domain"]
-    HSWRITE --> READY{"Filter - Ready to Unlock Campaign Assignment?"}
-    READY -- "True" --> UNLOCK["Outbound Sequencer - Unlock Campaign Assignment"]
-    READY -- "False" --> WAIT["Rate-Limit Cool-Down Delay"]
-    UNLOCK --> SLACK["Slack - Notify Ops on Domain Unlock"]
-    SLACK --> WAIT
-    SKIP --> WAIT
-    WAIT --> BATCH
+    T1["Webhook - HeyReach / Expandi Event"] --> NORM["Normalize LinkedIn Event & Pause Policy"]
+    T2["Manual On-Demand Omnichannel Test"] --> NORM
+    NORM --> ACT{"Filter - Connection Accept or DM Reply?"}
+    ACT -- "No" --> AUD["Audit Log - Dry-Run / Non-Actionable Event"]
+    ACT -- "Yes" --> GATE{"Safety Gate - Live Mode Enabled?"}
+    GATE -- "False" --> AUD
+    GATE -- "True" --> PAUSEQ{"Filter - Pause Smartlead Sequence?"}
+    GATE -- "True" --> HSUPD["HubSpot - Update Prospect Omnichannel State"]
+    PAUSEQ -- "True" --> SLPAU["Smartlead - Pause Cold Email Sequence"]
+    HSUPD --> HSNOTE["HubSpot - Log Conversation Note to Timeline"]
+    HSNOTE --> SLK["Slack - Notify Rep on LinkedIn Engagement"]
 ```
 
 ### Stage-by-Stage Node Reference
 
-1. **Triggers (`Daily Readiness Gate Schedule`, `Manual On-Demand Gate Audit`)**
-   - Runs daily at `08:00` (`0 8 * * *`) or manually on demand during provisioning and QA.
-2. **Configuration & Guardrails (`Load & Normalize Gate Config`, `Guardrail - Validate Gate Thresholds`)**
-   - Loads environment variables with safe defaults and validates `OUTBOUND_PLATFORM` (`smartlead` or `instantly`) and positive threshold parameters.
-3. **Candidate Extraction (`HubSpot - Fetch Candidate Sending Domains`, `Split Candidate Sending Domains`)**
-   - Searches HubSpot company/domain records tagged with `sending_domain_role = cold_outbound_sender` (and optionally filtered by `DOMAIN_GATE_TEST_PREFIX`).
-4. **Batched DNS & Warmup Evaluation (`Rate-Limit Batch Iterator`, `DNS - Query MX Records`, `DNS - Query Root TXT (SPF)`, `DNS - Query DKIM Selector TXT`, `DNS - Query DMARC TXT`, `DNS - Query Custom Tracking CNAME`, `Evaluate Domain DNS, Age & Warmup Checklist`)**
-   - Resolves `MX`, root `TXT` (`v=spf1`), `<DKIM_SELECTOR>._domainkey.<domain>` `TXT`, `_dmarc.<domain>` `TXT`, and `<TRACKING_SUBDOMAIN>.<domain>` `CNAME`.
-   - Evaluates registrar domain age (`sending_domain_age_days`), warmup maturity (`sending_warmup_days`, `sending_warmup_sent_count`), and DNS/CNAME checks against configured minimums.
-5. **Safety Gate, HubSpot Write, Sequencer Unlock & Slack Alert (`Safety Gate - Live Mode & State Changed?`, `HubSpot - Write Domain Readiness Gate State`, `Filter - Ready to Unlock Campaign Assignment?`, `Outbound Sequencer - Unlock Campaign Assignment`, `Slack - Notify Ops on Domain Unlock`, `Audit Log - Dry-Run / Unchanged Domain`)**
-   - Writes gate status and checklist JSON to HubSpot when `dry_run === false` AND `is_changed === true`.
-   - Unlocks campaign assignment on the sequencer and notifies Slack only when `is_ready === true`.
-6. **Throttling & Summary (`Rate-Limit Cool-Down Delay`, `Generate Readiness Audit Summary`)**
-   - Waits `batch_delay_ms` between batches and emits a run summary with audited, ready, blocked, and updated counts.
+1. **Triggers (`Webhook - HeyReach / Expandi Event`, `Manual On-Demand Omnichannel Test`)**
+   - Listens on `POST https://your-n8n-instance.example/webhook/linkedin-omnichannel-event` for incoming LinkedIn outreach events and supports manual execution.
+2. **Configuration & Normalization (`Normalize LinkedIn Event & Pause Policy`)**
+   - Reads environment settings safely, validates `LINKEDIN_SOURCE` (`heyreach` or `expandi`), normalizes raw event names into `connection_accepted` or `dm_reply`, extracts prospect email/name/LinkedIn URL/message body, and computes `should_pause_email` plus `event_hash`.
+3. **Actionability & Safety Gates (`Filter - Connection Accept or DM Reply?`, `Safety Gate - Live Mode Enabled?`, `Filter - Pause Smartlead Sequence?`)**
+   - Routes non-actionable events or dry-run runs to **Audit Log - Dry-Run / Non-Actionable Event** with zero external side effects.
+   - In live mode, pauses the prospect's Smartlead campaign sequence when `should_pause_email === true`.
+4. **HubSpot State & Timeline Sync (`HubSpot - Update Prospect Omnichannel State`, `HubSpot - Log Conversation Note to Timeline`)**
+   - Upserts `omni_*` properties on the HubSpot contact by `email` and creates a HubSpot Note object documenting the LinkedIn event and DM text.
+5. **Rep Alerting (`Slack - Notify Rep on LinkedIn Engagement`)**
+   - Posts a concise Slack Block Kit summary to `YOUR_SLACK_CHANNEL_NAME`.
 
 ---
 
@@ -168,53 +122,47 @@ flowchart TD
 ### Software & Runtime Requirements
 - **n8n Version:** `v1.65.0` or newer.
 - **Node.js `crypto` Access:** Ensure `NODE_FUNCTION_ALLOW_BUILTIN=crypto` (or `*`) is enabled if self-hosted n8n restricts built-in modules.
+- **Webhook Endpoint:** Public HTTPS n8n webhook URL registered in HeyReach or Expandi.
 
-### HubSpot Private App Scopes (`YOUR_HUBSPOT_CREDENTIAL`)
-- `crm.objects.companies.read` — Read candidate sending domain records and warmup/age properties.
-- `crm.objects.companies.write` — Update `sending_campaign_unlocked`, `sending_readiness_status`, `sending_readiness_checklist_json`, audit timestamp, and hash properties.
+### Required Credentials
+- **HubSpot Private App (`YOUR_HUBSPOT_CREDENTIAL`):**
+  - `crm.objects.contacts.read`
+  - `crm.objects.contacts.write`
+  - `crm.objects.notes.write` (for timeline note creation)
+- **Smartlead API (`YOUR_SMARTLEAD_CREDENTIAL`):**
+  - API key credential authorized to pause campaign leads.
+- **Slack Bot (`YOUR_SLACK_CREDENTIAL`):**
+  - `chat:write` scope with access to `YOUR_SLACK_CHANNEL_NAME`.
 
-### Required Custom HubSpot Company Properties
-Create these properties under **Settings -> Data Management -> Properties -> Company**:
+### Required Custom HubSpot Contact Properties
+Create these properties under **Settings -> Data Management -> Properties -> Contact**:
 
-| Internal Name | Label | Field Type | Role |
+| Internal Name | Label | Field Type | Purpose |
 | :--- | :--- | :--- | :--- |
-| `sending_domain_role` | Sending Domain Role | Single-line text | **Input:** Set to `cold_outbound_sender` for audited domains. |
-| `sending_domain_age_days` | Sending Domain Age (Days) | Number | **Input:** Registrar age in days (e.g., from RDAP/WHOIS sync). |
-| `sending_warmup_days` | Sending Warmup Days | Number | **Input:** Days active in warmup pool. |
-| `sending_warmup_sent_count` | Sending Warmup Sent Count | Number | **Input:** Total warmup emails sent to date. |
-| `sending_tracker_account_id` | Sequencer Sending Account ID | Single-line text | **Input:** Smartlead/Instantly email account ID to unlock. |
-| `sending_campaign_unlocked` | Campaign Assignment Unlocked | Single-line text | **Output:** `"true"` when all pre-flight checks pass, else `"false"`. |
-| `sending_readiness_status` | Readiness Gate Status | Single-line text | **Output:** `READY_FOR_CAMPAIGN` or `BLOCKED_PREFLIGHT`. |
-| `sending_readiness_checklist_json` | Readiness Checklist (JSON) | Multi-line text | **Output:** Serialized per-check pass/fail diagnostics. |
-| `sending_last_audited_at` | Gate Last Audited At | Single-line text / Datetime | **Audit:** ISO-8601 UTC timestamp of last update. |
-| `sending_gate_last_hash` | Gate Last Payload Hash | Single-line text | **State:** 16-char SHA-256 fingerprint for idempotency. |
-
-### Outbound Sequencer & Slack Credentials
-- **Outbound Sequencer (`YOUR_OUTBOUND_CREDENTIAL`):** API key credential for Smartlead/Instantly account management.
-- **Slack Bot (`YOUR_SLACK_CREDENTIAL`):** Bot token with `chat:write` scope for `YOUR_SLACK_CHANNEL_NAME`.
+| `omni_linkedin_status` | LinkedIn Omnichannel Status | Single-line text | `LINKEDIN_CONNECTED` or `LINKEDIN_REPLIED`. |
+| `omni_last_linkedin_event` | Last LinkedIn Event | Single-line text | `connection_accepted` or `dm_reply`. |
+| `omni_last_linkedin_event_at` | Last LinkedIn Event At | Single-line text | Timestamp of the LinkedIn event. |
+| `omni_last_event_hash` | Omnichannel Event Hash | Single-line text | 16-char SHA-256 event fingerprint. |
+| `omni_cold_email_paused` | Cold Email Sequence Paused | Single-line text | `"true"` or `"false"` reflecting pause action. |
 
 ---
 
 ## Quick Start & Staged Go-Live Steps
 
 ### Stage 1: Import & Configure Environment
-1. Copy `.env.example` to `.env` and keep `DOMAIN_GATE_DRY_RUN=true`.
-2. Set `DKIM_SELECTOR`, `TRACKING_SUBDOMAIN`, `EXPECTED_TRACKING_CNAME_SUFFIX`, `MIN_DOMAIN_AGE_DAYS`, `MIN_WARMUP_DAYS` (default `21`), and `MIN_WARMUP_SENT` (default `250`).
-3. Import `workflow.json` into n8n and bind your credentials.
+1. Copy `.env.example` to `.env` and keep `OMNI_DRY_RUN=true`.
+2. Set `LINKEDIN_SOURCE` (`heyreach` or `expandi`), `PAUSE_ON_ACCEPT`, `PAUSE_ON_DM_REPLY`, and `SMARTLEAD_CAMPAIGN_ID`.
+3. Import `workflow.json` into n8n and bind credentials.
 
-### Stage 2: Seed Synthetic Test Domain (`zzz_TEST_`)
-1. Set `DOMAIN_GATE_TEST_PREFIX=zzz_TEST_`.
-2. Create a test company in HubSpot named `zzz_TEST_Outbound_Domain` with `domain = example.invalid`, `sending_domain_role = cold_outbound_sender`, `sending_domain_age_days = 20`, `sending_warmup_days = 24`, and `sending_warmup_sent_count = 320`.
+### Stage 2: Dry-Run Event Verification
+1. Trigger a manual or webhook test using a synthetic payload (`zzz_TEST_prospect@example.invalid` with `event_type: "message_reply"`).
+2. Inspect **Normalize LinkedIn Event & Pause Policy** and **Audit Log - Dry-Run / Non-Actionable Event** to confirm `normalized_event`, `should_pause_email`, and `event_hash` while `dry_run` remains `true`.
 
-### Stage 3: Dry-Run Audit Verification
-1. Run **Manual On-Demand Gate Audit**.
-2. Inspect **Audit Log - Dry-Run / Unchanged Domain** to confirm `checklist`, `failed_checks`, `is_ready`, and `gate_hash` evaluate accurately with `dry_run: true`.
-
-### Stage 4: Controlled Live Cutover
-1. Set `DOMAIN_GATE_DRY_RUN=false` while keeping `DOMAIN_GATE_TEST_PREFIX=zzz_TEST_`.
-2. Run once manually and verify HubSpot properties update cleanly.
-3. Run a second time without changes to verify idempotency (`SKIPPED_UNCHANGED_HASH`).
-4. Clear `DOMAIN_GATE_TEST_PREFIX=`, remove `zzz_TEST_` records, and activate **Daily Readiness Gate Schedule**.
+### Stage 3: Controlled Live Cutover
+1. Create the 5 custom HubSpot contact properties listed above.
+2. Set `OMNI_DRY_RUN=false` and `OMNI_TEST_PREFIX=zzz_TEST_`.
+3. Test with a synthetic `zzz_TEST_` prospect and confirm Smartlead lead pause, HubSpot contact/note creation, and Slack notification.
+4. Clear `OMNI_TEST_PREFIX=`, activate the workflow, register `https://your-n8n-instance.example/webhook/linkedin-omnichannel-event` in HeyReach/Expandi, and clean up `zzz_TEST_` records.
 
 ---
 
@@ -222,55 +170,55 @@ Create these properties under **Settings -> Data Management -> Properties -> Com
 
 | Variable | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `DOMAIN_GATE_DRY_RUN` | Boolean | `true` | When `true`, runs DNS and warmup checks and logs results without mutating HubSpot, unlocking campaigns, or posting to Slack. |
-| `DOMAIN_GATE_TEST_PREFIX` | String | `""` | Optional company name token filter (`zzz_TEST_`) for staging tests. |
-| `OUTBOUND_PLATFORM` | String | `smartlead` | Target outbound platform (`smartlead` or `instantly`). |
-| `DOMAIN_GATE_BATCH_SIZE` | Integer | `15` | Number of domains audited per batch iteration. |
-| `DOMAIN_GATE_BATCH_DELAY_MS` | Integer | `1500` | Cool-down delay in milliseconds between batches. |
-| `MIN_DOMAIN_AGE_DAYS` | Integer | `14` | Minimum registrar age in days required to pass the domain age check. |
-| `MIN_WARMUP_DAYS` | Integer | `21` | Minimum warmup days required before campaign assignment unlock. |
-| `MIN_WARMUP_SENT` | Integer | `250` | Minimum warmup emails sent required before campaign assignment unlock. |
-| `DKIM_SELECTOR` | String | `default` | DNS selector queried at `<DKIM_SELECTOR>._domainkey.<domain>`. |
-| `TRACKING_SUBDOMAIN` | String | `track` | Subdomain queried for custom tracking `CNAME` (`<TRACKING_SUBDOMAIN>.<domain>`). |
-| `EXPECTED_TRACKING_CNAME_SUFFIX` | String | `example.invalid` | Expected CNAME target suffix (any non-empty CNAME passes if left as `example.invalid`). |
-| `SLACK_ALERT_CHANNEL` | String | `YOUR_SLACK_CHANNEL_NAME` | Slack channel name or ID for domain unlock notifications. |
+| `OMNI_DRY_RUN` | Boolean | `true` | When `true`, normalizes events and logs audit previews without pausing Smartlead sequences, writing to HubSpot, or posting to Slack. |
+| `OMNI_TEST_PREFIX` | String | `""` | Optional staging identifier prefix (`zzz_TEST_`) for isolated test runs. |
+| `LINKEDIN_SOURCE` | String | `heyreach` | LinkedIn automation source (`heyreach` or `expandi`). |
+| `PAUSE_ON_ACCEPT` | Boolean | `true` | When `true`, pauses cold email steps when a prospect accepts a LinkedIn connection request. |
+| `PAUSE_ON_DM_REPLY` | Boolean | `true` | When `true`, pauses cold email steps when a prospect replies via LinkedIn DM. |
+| `SMARTLEAD_CAMPAIGN_ID` | String | `YOUR_SMARTLEAD_CAMPAIGN_ID` | Default Smartlead campaign ID when not supplied in the webhook payload. |
+| `SLACK_ALERT_CHANNEL` | String | `YOUR_SLACK_CHANNEL_NAME` | Slack channel name or ID for rep notifications. |
 
 ---
 
 ## Data / Payload / Field / Assertion Reference
 
-### Readiness Evaluation Rules
-- **Registrar Age:** `sending_domain_age_days >= MIN_DOMAIN_AGE_DAYS`
-- **MX Record:** At least one `MX` answer returned for `<domain>`
-- **SPF Record:** At least one root `TXT` record containing `v=spf1`
-- **DKIM Record:** At least one `<DKIM_SELECTOR>._domainkey.<domain>` `TXT` record containing `v=DKIM1`, `k=rsa`, or `p=`
-- **DMARC Record:** At least one `_dmarc.<domain>` `TXT` record containing `v=DMARC1`
-- **Tracking CNAME:** `<TRACKING_SUBDOMAIN>.<domain>` resolves to a valid `CNAME` target matching `EXPECTED_TRACKING_CNAME_SUFFIX` (or any target when set to `example.invalid`)
-- **Warmup Gate:** `sending_warmup_days >= MIN_WARMUP_DAYS` AND `sending_warmup_sent_count >= MIN_WARMUP_SENT`
-
-### Serialized `sending_readiness_checklist_json` Schema
+### Normalized Omnichannel Event Schema
 
 ```json
 {
-  "domain_age_days": { "actual": 22, "required": 14, "passed": true },
-  "mx_record": { "passed": true, "count": 2 },
-  "spf_record": { "passed": true },
-  "dkim_record": { "selector": "s1", "passed": true },
-  "dmarc_record": { "passed": true },
-  "tracking_cname": { "subdomain": "track.zzz_TEST_sender.example.invalid", "passed": true },
-  "warmup_days": { "actual": 24, "required": 21, "passed": true },
-  "warmup_volume": { "actual": 340, "required": 250, "passed": true }
+  "source": "heyreach",
+  "raw_event_type": "message_reply",
+  "normalized_event": "dm_reply",
+  "is_actionable": true,
+  "should_pause_email": true,
+  "prospect_email": "zzz_TEST_jordan.lee@example.invalid",
+  "prospect_name": "Jordan Lee",
+  "linkedin_url": "https://www.linkedin.com/in/zzz-test-jordan-lee",
+  "smartlead_lead_id": "900123",
+  "campaign_id": "YOUR_SMARTLEAD_CAMPAIGN_ID",
+  "message_body": "Thanks for reaching out—happy to chat next Tuesday at 2 PM.",
+  "event_timestamp": "2026-11-30T10:15:00.000Z",
+  "event_hash": "5f2a90c14d88e713"
 }
 ```
+
+### Event-to-Pause Matrix
+
+| Normalized Event | `PAUSE_ON_ACCEPT` | `PAUSE_ON_DM_REPLY` | `should_pause_email` | HubSpot `omni_linkedin_status` |
+| :--- | :--- | :--- | :--- | :--- |
+| `connection_accepted` | `true` | Any | `true` | `LINKEDIN_CONNECTED` |
+| `connection_accepted` | `false` | Any | `false` | `LINKEDIN_CONNECTED` |
+| `dm_reply` | Any | `true` | `true` | `LINKEDIN_REPLIED` |
+| `dm_reply` | Any | `false` | `false` | `LINKEDIN_REPLIED` |
+| `other` | Any | Any | `false` | Skipped (`is_actionable: false`) |
 
 ---
 
 ## Error Handling, Rate Limits & Edge Cases
 
-- **Missing or Empty `domain` Property:** **Split Candidate Sending Domains** filters out records lacking a non-empty `domain` string so malformed records do not trigger invalid DNS queries.
-- **Zero Matching Candidate Domains:** Returns `[]` cleanly and completes the run without error.
-- **Transient DNS or API Errors:** DNS resolver and HubSpot/sequencer HTTP nodes use retry backoff (`maxTries: 3`). If a specific domain still fails a DNS or warmup check, it remains `BLOCKED_PREFLIGHT` (`sending_campaign_unlocked = "false"`).
-- **Idempotency:** Re-running when DNS, age, warmup counts, and checklist results are unchanged skips HubSpot `PATCH` and sequencer unlock calls via `gate_hash`.
+- **Missing Email and LinkedIn URL:** **Normalize LinkedIn Event & Pause Policy** throws a validation error if both `prospect_email` and `linkedin_url` are absent.
+- **Non-Actionable Events (e.g., Profile Views, Sent Invites):** Filtered out cleanly at **Filter - Connection Accept or DM Reply?** and recorded in **Audit Log - Dry-Run / Non-Actionable Event**.
+- **HTTP Retry Backoff:** Smartlead pause, HubSpot contact/note API calls, and Slack notifications configure retry backoff (`maxTries: 3`) for transient errors or `429` rate limits.
 
 ---
 
@@ -278,26 +226,25 @@ Create these properties under **Settings -> Data Management -> Properties -> Com
 
 | Symptom | Likely Cause | Resolution |
 | :--- | :--- | :--- |
-| `dkim_record.passed` is `false` despite DKIM being configured | `DKIM_SELECTOR` does not match the actual selector published in DNS (e.g., `s1`, `google`, `mail`). | Update `DKIM_SELECTOR` in `.env` to match your provider's selector. |
-| `tracking_cname.passed` is `false` | Custom tracking subdomain CNAME is missing or points to a different suffix than `EXPECTED_TRACKING_CNAME_SUFFIX`. | Verify DNS CNAME propagation for `<TRACKING_SUBDOMAIN>.<domain>` and check `EXPECTED_TRACKING_CNAME_SUFFIX`. |
-| Domain stays `BLOCKED_PREFLIGHT` even with passing DNS | `sending_warmup_days < 21` or `sending_warmup_sent_count < 250` or `sending_domain_age_days < MIN_DOMAIN_AGE_DAYS`. | Inspect `failed_checks` and `checklist` in the node output to see which exact metric is below threshold. |
-| HubSpot `PATCH` returns `400 PROPERTY_DOESNT_EXIST` | Custom `sending_*` properties have not been created in HubSpot. | Create all `sending_*` properties listed in [Prerequisites](#required-custom-hubspot-company-properties). |
+| Event routes to **Audit Log - Dry-Run / Non-Actionable Event** with `normalized_event: "other"` | Webhook `event_type` field uses a custom string not yet mapped. | Inspect `raw_event_type` in **Normalize LinkedIn Event & Pause Policy** and add the event string to the mapping list. |
+| Smartlead sequence is not paused on connection accept | `PAUSE_ON_ACCEPT` is `false`, `OMNI_DRY_RUN` is `true`, or `smartlead_lead_id` / `campaign_id` is missing. | Verify environment flags and ensure `smartlead_lead_id` and `campaign_id` are present on the incoming payload or config. |
+| HubSpot returns `400 PROPERTY_DOESNT_EXIST` | Custom `omni_*` contact properties are missing in HubSpot. | Create all 5 `omni_*` contact properties listed in [Prerequisites](#required-custom-hubspot-contact-properties). |
 
 ---
 
 ## Repository Layout
 
 ```text
-n8n-outbound-cold-domain-provisioning-warmup-readiness-gate/
-├── .env.example              # Safe environment variable template for DNS selectors, warmup thresholds, and dry-run
+n8n-outbound-linkedin-connection-accept-omnichannel-sequencer/
+├── .env.example              # Safe environment variable template for pause flags, source, and dry-run
 ├── .gitignore                # Excludes .env secrets, local logs, n8n state, and OS/editor files
 ├── CHANGELOG.md              # Semantic version history following Keep a Changelog
 ├── DISCLAIMER.md             # Standalone automation risk & liability limitation notice
 ├── LICENSE                   # MIT License (2026 dhRobin Systems)
-├── README.md                 # Complete architectural guide, checklist rules, setup, and troubleshooting
+├── README.md                 # Complete architectural guide, rules, setup steps, and troubleshooting
 ├── workflow.json             # Importable n8n workflow JSON definition
 └── examples/
-    └── sample-output.md      # Sanitized readiness evaluation output, HubSpot PATCH, Slack alert, and summary
+    └── sample-output.md      # Sanitized LinkedIn event, HubSpot payloads, and Slack alert
 ```
 
 ---
@@ -315,7 +262,7 @@ n8n-outbound-cold-domain-provisioning-warmup-readiness-gate/
 
 ## ⚠️ Disclaimer & Liability Limitation
 
-Use at your own risk. The code, workflows, and scripts provided in this repository (`n8n-outbound-cold-domain-provisioning-warmup-readiness-gate`) are for educational and architectural demonstration purposes.
+Use at your own risk. The code, workflows, and scripts provided in this repository (`n8n-outbound-linkedin-connection-accept-omnichannel-sequencer`) are for educational and architectural demonstration purposes.
 
 - **No Liability:** The author and dhRobin Systems assume no responsibility or liability for any direct, indirect, incidental, or consequential damages resulting from the use, misuse, or deployment of these scripts and workflows.
 - **CRM Data, Lead Routing & Alerting Risks:** CRM automation carries inherent risks. Misconfigured filters, incorrect property mappings, bad API calls, or aggressive polling can produce wrong SLA alerts, reassign lead ownership to the wrong people, overwrite CRM data, exhaust API rate limits, flood Slack channels, or cause leads to be missed or mis-routed. Always verify write/mutation behavior and test safely before running against live records.
