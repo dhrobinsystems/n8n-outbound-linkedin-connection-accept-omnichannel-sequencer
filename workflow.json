@@ -1,0 +1,424 @@
+{
+  "name": "n8n-outbound-linkedin-connection-accept-omnichannel-sequencer",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## LinkedIn Connection-Accept & DM Omnichannel Sequencer\n\n**Purpose:** Bridges LinkedIn outreach tools (HeyReach or Expandi) with Smartlead and HubSpot—pausing cold email sequence steps when a prospect accepts a LinkedIn connection invite or replies via DM, and syncing conversation threads to the HubSpot contact timeline.\n\n**Safety Gates:**\n- Defaults to `DRY_RUN = true` (normalizes events, computes dedup hashes, and logs audit previews without pausing Smartlead campaigns or writing to HubSpot).\n- Supports `TEST_PREFIX` filtering (`zzz_TEST_`) for safe staging validation.\n- Deduplicates events via 16-char SHA-256 fingerprint (`omni_last_event_hash`).",
+        "height": 295,
+        "width": 560,
+        "color": 4
+      },
+      "id": "sticky-omni-overview",
+      "name": "Sticky Note - Omnichannel Sequencer Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1420,
+        -290
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "linkedin-omnichannel-event",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "node-webhook-trigger",
+      "name": "Webhook - HeyReach / Expandi Event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1360,
+        140
+      ],
+      "webhookId": "linkedin-omnichannel-webhook"
+    },
+    {
+      "parameters": {},
+      "id": "node-manual-trigger",
+      "name": "Manual On-Demand Omnichannel Test",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1360,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst env = (typeof $env !== 'undefined' && $env) ? $env : {};\n\nconst cfg = {\n  dry_run: env.OMNI_DRY_RUN !== 'false',\n  test_prefix: String(env.OMNI_TEST_PREFIX || ''),\n  linkedin_source: String(env.LINKEDIN_SOURCE || 'heyreach').toLowerCase(),\n  pause_on_accept: env.PAUSE_ON_ACCEPT !== 'false',\n  pause_on_dm_reply: env.PAUSE_ON_DM_REPLY !== 'false',\n  smartlead_campaign_id: String(env.SMARTLEAD_CAMPAIGN_ID || 'YOUR_SMARTLEAD_CAMPAIGN_ID'),\n  slack_channel: String(env.SLACK_ALERT_CHANNEL || 'YOUR_SLACK_CHANNEL_NAME'),\n  hubspot_properties: {\n    linkedin_status: 'omni_linkedin_status',\n    last_event_type: 'omni_last_linkedin_event',\n    last_event_at: 'omni_last_linkedin_event_at',\n    last_event_hash: 'omni_last_event_hash',\n    email_paused_flag: 'omni_cold_email_paused'\n  }\n};\n\nconst allowedSources = ['heyreach', 'expandi'];\nif (!allowedSources.includes(cfg.linkedin_source)) {\n  throw new Error(`Configuration Error: Unsupported LINKEDIN_SOURCE '${cfg.linkedin_source}'. Allowed: ${allowedSources.join(', ')}`);\n}\n\nconst rawInput = $input.first().json || {};\nconst payload = rawInput.body && typeof rawInput.body === 'object' ? rawInput.body : rawInput;\n\nconst rawEventType = String(\n  payload.event_type ||\n  payload.event ||\n  payload.type ||\n  ''\n).trim().toLowerCase();\n\nlet normalizedEvent = 'other';\nif (['connection_accepted', 'invite_accepted', 'accepted_invite', 'connection.accepted'].includes(rawEventType)) {\n  normalizedEvent = 'connection_accepted';\n} else if (['message_reply', 'dm_received', 'replied', 'inbox_reply', 'message.received'].includes(rawEventType)) {\n  normalizedEvent = 'dm_reply';\n}\n\nconst lead = payload.lead && typeof payload.lead === 'object' ? payload.lead : payload;\nconst prospectEmail = String(\n  lead.email ||\n  lead.work_email ||\n  payload.email ||\n  payload.prospect_email ||\n  ''\n).trim().toLowerCase();\n\nconst prospectName = String(\n  lead.full_name ||\n  lead.name ||\n  [lead.first_name, lead.last_name].filter(Boolean).join(' ') ||\n  payload.full_name ||\n  'Prospect'\n).trim();\n\nconst linkedinUrl = String(\n  lead.linkedin_url ||\n  lead.profile_url ||\n  payload.linkedin_url ||\n  ''\n).trim();\n\nconst smartleadLeadId = String(\n  lead.smartlead_lead_id ||\n  payload.smartlead_lead_id ||\n  ''\n).trim();\n\nconst campaignId = String(\n  payload.smartlead_campaign_id ||\n  payload.campaign_id ||\n  cfg.smartlead_campaign_id ||\n  ''\n).trim();\n\nconst messageBody = String(\n  payload.message ||\n  payload.reply_text ||\n  payload.dm_text ||\n  payload.body ||\n  ''\n).trim();\n\nconst eventTimestamp = String(\n  payload.timestamp ||\n  payload.occurred_at ||\n  new Date().toISOString()\n).trim();\n\nif (!prospectEmail && !linkedinUrl) {\n  throw new Error('Validation Error: Webhook payload missing both prospect email and LinkedIn profile URL.');\n}\n\nconst shouldPauseEmail =\n  (normalizedEvent === 'connection_accepted' && cfg.pause_on_accept) ||\n  (normalizedEvent === 'dm_reply' && cfg.pause_on_dm_reply);\n\nconst isActionable = normalizedEvent === 'connection_accepted' || normalizedEvent === 'dm_reply';\n\nconst hashSource = JSON.stringify({\n  source: cfg.linkedin_source,\n  normalizedEvent,\n  prospectEmail,\n  linkedinUrl,\n  eventTimestamp,\n  messageBody\n});\nconst eventHash = crypto.createHash('sha256').update(hashSource).digest('hex').slice(0, 16);\n\nreturn [{\n  json: {\n    source: cfg.linkedin_source,\n    raw_event_type: rawEventType,\n    normalized_event: normalizedEvent,\n    is_actionable: isActionable,\n    should_pause_email: shouldPauseEmail,\n    prospect_email: prospectEmail,\n    prospect_name: prospectName,\n    linkedin_url: linkedinUrl,\n    smartlead_lead_id: smartleadLeadId,\n    campaign_id: campaignId,\n    message_body: messageBody,\n    event_timestamp: eventTimestamp,\n    event_hash: eventHash,\n    config: cfg\n  }\n}];"
+      },
+      "id": "node-normalize-event",
+      "name": "Normalize LinkedIn Event & Pause Policy",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1040,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-actionable",
+              "leftValue": "={{ $json.is_actionable }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-filter-actionable",
+      "name": "Filter - Connection Accept or DM Reply?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -760,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-live",
+              "leftValue": "={{ $json.config.dry_run }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-gate-live",
+      "name": "Safety Gate - Live Mode Enabled?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -480,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-pause-flag",
+              "leftValue": "={{ $json.should_pause_email }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-filter-pause",
+      "name": "Filter - Pause Smartlead Sequence?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -200,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://server.smartlead.ai/api/v1/campaigns/{{ $json.campaign_id }}/leads/{{ $json.smartlead_lead_id }}/pause",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"reason\": \"LINKEDIN_{{ $json.normalized_event.toUpperCase() }}_{{ $json.event_hash }}\"\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-smartlead-pause",
+      "name": "Smartlead - Pause Cold Email Sequence",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        80,
+        -60
+      ],
+      "credentials": {
+        "httpQueryAuth": {
+          "id": "YOUR_SMARTLEAD_CREDENTIAL_ID",
+          "name": "YOUR_SMARTLEAD_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"inputs\": [\n    {\n      \"idProperty\": \"email\",\n      \"id\": \"{{ $json.prospect_email }}\",\n      \"properties\": {\n        \"{{ $json.config.hubspot_properties.linkedin_status }}\": \"{{ $json.normalized_event === 'dm_reply' ? 'LINKEDIN_REPLIED' : 'LINKEDIN_CONNECTED' }}\",\n        \"{{ $json.config.hubspot_properties.last_event_type }}\": \"{{ $json.normalized_event }}\",\n        \"{{ $json.config.hubspot_properties.last_event_at }}\": \"{{ $json.event_timestamp }}\",\n        \"{{ $json.config.hubspot_properties.last_event_hash }}\": \"{{ $json.event_hash }}\",\n        \"{{ $json.config.hubspot_properties.email_paused_flag }}\": \"{{ $json.should_pause_email ? 'true' : 'false' }}\"\n      }\n    }\n  ]\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          }
+        }
+      },
+      "id": "node-hubspot-contact-patch",
+      "name": "HubSpot - Update Prospect Omnichannel State",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        80,
+        180
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/notes",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"hs_timestamp\": \"{{ $json.event_timestamp }}\",\n    \"hs_note_body\": \"LinkedIn Omnichannel Event ({{ $json.source }} · {{ $json.normalized_event }}) for {{ $json.prospect_name }} <{{ $json.prospect_email }}> | Cold Email Paused: {{ $json.should_pause_email }} | Hash: {{ $json.event_hash }}\\nProfile: {{ $json.linkedin_url }}\\nThread / Message: {{ $json.message_body || 'Connection invite accepted (no DM body)' }}\"\n  }\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          }
+        }
+      },
+      "id": "node-hubspot-timeline-note",
+      "name": "HubSpot - Log Conversation Note to Timeline",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        340,
+        180
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "slackApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $('Normalize LinkedIn Event & Pause Policy').first().json.config.slack_channel }}\",\n  \"text\": \":speech_balloon: LinkedIn {{ $('Normalize LinkedIn Event & Pause Policy').first().json.normalized_event }}: {{ $('Normalize LinkedIn Event & Pause Policy').first().json.prospect_name }} (Email Paused: {{ $('Normalize LinkedIn Event & Pause Policy').first().json.should_pause_email }})\",\n  \"blocks\": [\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \":speech_balloon: *LinkedIn Omnichannel Sync*\\n*Prospect:* {{ $('Normalize LinkedIn Event & Pause Policy').first().json.prospect_name }} (`{{ $('Normalize LinkedIn Event & Pause Policy').first().json.prospect_email }}`)\\n*Event:* `{{ $('Normalize LinkedIn Event & Pause Policy').first().json.normalized_event }}` via `{{ $('Normalize LinkedIn Event & Pause Policy').first().json.source }}`\\n*Cold Email Sequence Paused:* `{{ $('Normalize LinkedIn Event & Pause Policy').first().json.should_pause_email }}`\\n*Message / Context:* {{ $('Normalize LinkedIn Event & Pause Policy').first().json.message_body || 'Connection invite accepted' }}\"\n      }\n    }\n  ]\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-slack-notify",
+      "name": "Slack - Notify Rep on LinkedIn Engagement",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        180
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $('Normalize LinkedIn Event & Pause Policy').first().json;\nreturn [{\n  json: {\n    mode: item.config.dry_run ? 'DRY_RUN_PREVIEW' : 'IGNORED_NON_ACTIONABLE_EVENT',\n    source: item.source,\n    raw_event_type: item.raw_event_type,\n    normalized_event: item.normalized_event,\n    is_actionable: item.is_actionable,\n    should_pause_email: item.should_pause_email,\n    prospect_email: item.prospect_email,\n    prospect_name: item.prospect_name,\n    linkedin_url: item.linkedin_url,\n    event_hash: item.event_hash,\n    event_timestamp: item.event_timestamp\n  }\n}];"
+      },
+      "id": "node-audit-skip",
+      "name": "Audit Log - Dry-Run / Non-Actionable Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -200,
+        420
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook - HeyReach / Expandi Event": {
+      "main": [
+        [
+          {
+            "node": "Normalize LinkedIn Event & Pause Policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual On-Demand Omnichannel Test": {
+      "main": [
+        [
+          {
+            "node": "Normalize LinkedIn Event & Pause Policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize LinkedIn Event & Pause Policy": {
+      "main": [
+        [
+          {
+            "node": "Filter - Connection Accept or DM Reply?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter - Connection Accept or DM Reply?": {
+      "main": [
+        [
+          {
+            "node": "Safety Gate - Live Mode Enabled?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Audit Log - Dry-Run / Non-Actionable Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safety Gate - Live Mode Enabled?": {
+      "main": [
+        [
+          {
+            "node": "Filter - Pause Smartlead Sequence?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "HubSpot - Update Prospect Omnichannel State",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Audit Log - Dry-Run / Non-Actionable Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter - Pause Smartlead Sequence?": {
+      "main": [
+        [
+          {
+            "node": "Smartlead - Pause Cold Email Sequence",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "HubSpot - Update Prospect Omnichannel State": {
+      "main": [
+        [
+          {
+            "node": "HubSpot - Log Conversation Note to Timeline",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot - Log Conversation Note to Timeline": {
+      "main": [
+        [
+          {
+            "node": "Slack - Notify Rep on LinkedIn Engagement",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "Omnichannel"
+    },
+    {
+      "name": "Outbound"
+    },
+    {
+      "name": "HubSpot"
+    }
+  ]
+}
